@@ -44,6 +44,9 @@ RUN pnpm ui:build
 
 ENV NODE_ENV=production
 
+# Ensure extension dependencies are resolved (pnpm workspace symlinks may break)
+RUN cd /app/extensions/nostr && pnpm install --frozen-lockfile 2>/dev/null || npm install --omit=dev 2>/dev/null || true
+
 # Allow non-root user to write temp files during runtime/tests.
 RUN chown -R node:node /app
 

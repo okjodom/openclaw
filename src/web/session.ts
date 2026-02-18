@@ -3,6 +3,7 @@ import fsSync from "node:fs";
 import {
   DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
+  fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   makeWASocket,
   useMultiFileAuthState,
@@ -104,12 +105,17 @@ export async function createWaSocket(
   const sessionLogger = getChildLogger({ module: "web-session" });
   maybeRestoreCredsFromBackup(authDir);
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
-  // Use the protocol version bundled with the installed Baileys package rather
-  // than fetching from GitHub master (fetchLatestBaileysVersion). The fetched
-  // version drifts ahead of what rc.9 actually implements, causing WhatsApp to
-  // send protocol messages the socket can't handle (515 stream error).
+  // Fetch the latest WhatsApp protocol version from GitHub, falling back to the
+  // bundled version if the fetch fails. The bundled version in rc.9 is often too
+  // old for WhatsApp's servers (515 stream error), so we prefer the fetched one.
   // Ref: https://github.com/openclaw/openclaw/issues/20157
-  const version = DEFAULT_CONNECTION_CONFIG.version as [number, number, number];
+  let version: [number, number, number];
+  try {
+    const fetched = await fetchLatestBaileysVersion();
+    version = fetched.version;
+  } catch {
+    version = DEFAULT_CONNECTION_CONFIG.version as [number, number, number];
+  }
   const sock = makeWASocket({
     auth: {
       creds: state.creds,
