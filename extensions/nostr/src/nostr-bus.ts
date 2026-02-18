@@ -7,6 +7,7 @@ import {
   type Event,
 } from "nostr-tools";
 import { decrypt, encrypt } from "nostr-tools/nip04";
+import { unwrapEvent, wrapEvent } from "nostr-tools/nip59";
 import type { NostrProfile } from "./config-schema.js";
 import {
   createMetrics,
@@ -25,7 +26,7 @@ import {
 } from "./nostr-state-store.js";
 import { createSeenTracker, type SeenTracker } from "./seen-tracker.js";
 
-export const DEFAULT_RELAYS = ["wss://relay.damus.io", "wss://nos.lol"];
+export const DEFAULT_RELAYS = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"];
 
 // ============================================================================
 // Constants
@@ -316,7 +317,8 @@ export function getPublicKeyFromPrivate(privateKey: string): string {
 // ============================================================================
 
 /**
- * Start the Nostr DM bus - subscribes to NIP-04 encrypted DMs
+ * Start the Nostr DM bus - subscribes to NIP-04 (kind 4) and NIP-44/NIP-59
+ * gift-wrapped (kind 1059) encrypted DMs.
  */
 export async function startNostrBus(options: NostrBusOptions): Promise<NostrBusHandle> {
   const {
@@ -488,20 +490,106 @@ export async function startNostrBus(options: NostrBusOptions): Promise<NostrBusH
     }
   }
 
+  // NIP-59 gift wrap handler (kind 1059) — unwraps NIP-44 encrypted DMs
+  async function handleGiftWrap(event: Event): Promise<void> {
+    try {
+      metrics.emit("event.received");
+
+      // Fast dedupe
+      if (seen.peek(event.id) || inflight.has(event.id)) {
+        metrics.emit("event.duplicate");
+        return;
+      }
+      inflight.add(event.id);
+
+      // p-tag check (gift wraps MUST have a p tag with recipient)
+      let targetsUs = false;
+      for (const t of event.tags) {
+        if (t[0] === "p" && t[1] === pk) {
+          targetsUs = true;
+          break;
+        }
+      }
+      if (!targetsUs) {
+        metrics.emit("event.rejected.wrong_kind");
+        return;
+      }
+
+      // Verify gift wrap signature (signed by ephemeral key)
+      if (!verifyEvent(event)) {
+        metrics.emit("event.rejected.invalid_signature");
+        onError?.(new Error("Invalid gift wrap signature"), `giftwrap ${event.id}`);
+        return;
+      }
+
+      seen.add(event.id);
+      metrics.emit("memory.seen_tracker_size", seen.size());
+
+      // Unwrap: gift wrap (kind 1059) → seal (kind 13) → rumor (kind 14)
+      let rumor: Event;
+      try {
+        rumor = unwrapEvent(event, sk) as Event;
+        metrics.emit("decrypt.success");
+      } catch (err) {
+        metrics.emit("decrypt.failure");
+        metrics.emit("event.rejected.decrypt_failed");
+        onError?.(err as Error, `unwrap giftwrap from ${event.pubkey}`);
+        return;
+      }
+
+      // The real sender is in the rumor's pubkey (set during seal creation)
+      const senderPubkey = rumor.pubkey;
+
+      // Self-message loop prevention
+      if (senderPubkey === pk) {
+        metrics.emit("event.rejected.self_message");
+        return;
+      }
+
+      const plaintext = rumor.content;
+      if (!plaintext) {
+        return;
+      }
+
+      // Create reply function that sends a NIP-44 gift-wrapped reply
+      const replyTo = async (text: string): Promise<void> => {
+        await sendGiftWrappedDm(
+          pool,
+          sk,
+          senderPubkey,
+          text,
+          relays,
+          metrics,
+          circuitBreakers,
+          healthTracker,
+          onError,
+        );
+      };
+
+      await onMessage(senderPubkey, plaintext, replyTo);
+
+      metrics.emit("event.processed");
+      scheduleStatePersist(rumor.created_at, event.id);
+    } catch (err) {
+      onError?.(err as Error, `giftwrap ${event.id}`);
+    } finally {
+      inflight.delete(event.id);
+    }
+  }
+
+  // Subscribe to NIP-04 DMs (kind 4)
   const sub = pool.subscribeMany(
     relays,
     { kinds: [4], "#p": [pk], since },
     {
       onevent: handleEvent,
       oneose: () => {
-        // EOSE handler - called when all stored events have been received
         for (const relay of relays) {
           metrics.emit("relay.message.eose", 1, { relay });
         }
         onEose?.(relays.join(", "));
       },
       onclose: (reason) => {
-        // Handle subscription close
         for (const relay of relays) {
           metrics.emit("relay.message.closed", 1, { relay });
           options.onDisconnect?.(relay);
@@ -511,9 +599,27 @@ export async function startNostrBus(options: NostrBusOptions): Promise<NostrBusH
     },
   );
 
-  // Public sendDm function
+  // Subscribe to NIP-59 gift-wrapped DMs (kind 1059)
+  const giftWrapSub = pool.subscribeMany(
+    relays,
+    { kinds: [1059], "#p": [pk], since },
+    {
+      onevent: handleGiftWrap,
+      oneose: () => {
+        // EOSE for gift wrap subscription
+      },
+      onclose: (reason) => {
+        onError?.(
+          new Error(`Gift wrap subscription closed: ${reason.join(", ")}`),
+          "giftwrap-subscription",
+        );
+      },
+    },
+  );
+
+  // Public sendDm function — uses NIP-59 gift wrap for modern client compatibility
   const sendDm = async (toPubkey: string, text: string): Promise<void> => {
-    await sendEncryptedDm(
+    await sendGiftWrappedDm(
       pool,
       sk,
       toPubkey,
@@ -568,6 +674,7 @@ export async function startNostrBus(options: NostrBusOptions): Promise<NostrBusH
   return {
     close: () => {
       sub.close();
+      giftWrapSub.close();
       seen.stop();
       // Flush pending state write synchronously on close
       if (pendingWrite) {
@@ -655,6 +762,66 @@ async function sendEncryptedDm(
   }
 
   throw new Error(`Failed to publish to any relay: ${lastError?.message}`);
+}
+
+// ============================================================================
+// Send Gift-Wrapped DM (NIP-44/NIP-59)
+// ============================================================================
+
+/**
+ * Send a gift-wrapped DM (NIP-59) to a pubkey.
+ * Uses NIP-44 encryption with ephemeral key wrapping.
+ */
+async function sendGiftWrappedDm(
+  pool: SimplePool,
+  sk: Uint8Array,
+  toPubkey: string,
+  text: string,
+  relays: string[],
+  metrics: NostrMetrics,
+  circuitBreakers: Map<string, CircuitBreaker>,
+  healthTracker: RelayHealthTracker,
+  onError?: (error: Error, context: string) => void,
+): Promise<void> {
+  // Create the gift wrap: rumor (kind 14) → seal (kind 13) → gift wrap (kind 1059)
+  const giftWrap = wrapEvent(
+    {
+      kind: 14,
+      content: text,
+      tags: [["p", toPubkey]],
+      created_at: Math.floor(Date.now() / 1000),
+    },
+    sk,
+    toPubkey,
+  );
+
+  // Publish to all relays (gift wraps should reach the recipient)
+  const sortedRelays = healthTracker.getSortedRelays(relays);
+
+  let lastError: Error | undefined;
+  for (const relay of sortedRelays) {
+    const cb = circuitBreakers.get(relay);
+    if (cb && !cb.canAttempt()) {
+      continue;
+    }
+
+    const startTime = Date.now();
+    try {
+      await pool.publish([relay], giftWrap);
+      const latency = Date.now() - startTime;
+      cb?.recordSuccess();
+      healthTracker.recordSuccess(relay, latency);
+      return;
+    } catch (err) {
+      lastError = err as Error;
+      cb?.recordFailure();
+      healthTracker.recordFailure(relay);
+      metrics.emit("relay.error", 1, { relay, latency: Date.now() - startTime });
+      onError?.(lastError, `publish giftwrap to ${relay}`);
+    }
+  }
+
+  throw new Error(`Failed to publish gift wrap to any relay: ${lastError?.message}`);
 }
 
 // ============================================================================
