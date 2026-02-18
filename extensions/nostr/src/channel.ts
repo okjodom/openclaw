@@ -2,9 +2,11 @@ import {
   buildChannelConfigSchema,
   collectStatusIssuesFromLastError,
   createDefaultChannelRuntimeState,
+  createReplyPrefixOptions,
   DEFAULT_ACCOUNT_ID,
   formatPairingApproveHint,
   type ChannelPlugin,
+  type OpenClawConfig,
 } from "openclaw/plugin-sdk";
 import type { NostrProfile } from "./config-schema.js";
 import { NostrConfigSchema } from "./config-schema.js";
@@ -18,6 +20,8 @@ import {
   resolveNostrAccount,
   type ResolvedNostrAccount,
 } from "./types.js";
+
+const CHANNEL_ID = "nostr" as const;
 
 // Store active bus handles per account
 const activeBuses = new Map<string, NostrBusHandle>();
@@ -214,21 +218,94 @@ export const nostrPlugin: ChannelPlugin<ResolvedNostrAccount> = {
             `[${account.accountId}] DM from ${senderPubkey}: ${text.slice(0, 50)}...`,
           );
 
-          // Forward to OpenClaw's message pipeline
-          // TODO: Replace with proper dispatchReplyWithBufferedBlockDispatcher call
-          await (
-            runtime.channel.reply as { handleInboundMessage?: (params: unknown) => Promise<void> }
-          ).handleInboundMessage?.({
-            channel: "nostr",
+          const cfg = runtime.config.loadConfig();
+
+          const route = runtime.channel.routing.resolveAgentRoute({
+            cfg: cfg as OpenClawConfig,
+            channel: CHANNEL_ID,
             accountId: account.accountId,
-            senderId: senderPubkey,
-            chatType: "direct",
-            chatId: senderPubkey, // For DMs, chatId is the sender's pubkey
-            text,
-            reply: async (responseText: string) => {
-              await reply(responseText);
+            peer: { kind: "direct", id: senderPubkey },
+          });
+
+          const envelopeOptions = runtime.channel.reply.resolveEnvelopeFormatOptions(
+            cfg as OpenClawConfig,
+          );
+          const storePath = runtime.channel.session.resolveStorePath(
+            (cfg as OpenClawConfig).session?.store,
+            { agentId: route.agentId },
+          );
+          const previousTimestamp = runtime.channel.session.readSessionUpdatedAt({
+            storePath,
+            sessionKey: route.sessionKey,
+          });
+          const body = runtime.channel.reply.formatAgentEnvelope({
+            channel: "Nostr",
+            from: senderPubkey,
+            timestamp: Date.now(),
+            previousTimestamp,
+            envelope: envelopeOptions,
+            body: text,
+          });
+
+          const ctxPayload = runtime.channel.reply.finalizeInboundContext({
+            Body: body,
+            RawBody: text,
+            CommandBody: text,
+            From: `nostr:${senderPubkey}`,
+            To: `nostr:${account.publicKey}`,
+            SessionKey: route.sessionKey,
+            AccountId: route.accountId,
+            ChatType: "direct",
+            ConversationLabel: senderPubkey,
+            SenderName: senderPubkey,
+            SenderId: senderPubkey,
+            Provider: CHANNEL_ID,
+            Surface: CHANNEL_ID,
+            Timestamp: Date.now(),
+            OriginatingChannel: CHANNEL_ID,
+            OriginatingTo: `nostr:${account.publicKey}`,
+            CommandAuthorized: true,
+          });
+
+          await runtime.channel.session.recordInboundSession({
+            storePath,
+            sessionKey: ctxPayload.SessionKey ?? route.sessionKey,
+            ctx: ctxPayload,
+            onRecordError: (err) => {
+              ctx.log?.error?.(`[${account.accountId}] session record error: ${String(err)}`);
             },
           });
+
+          const { onModelSelected, ...prefixOptions } = createReplyPrefixOptions({
+            cfg: cfg as OpenClawConfig,
+            agentId: route.agentId,
+            channel: CHANNEL_ID,
+            accountId: account.accountId,
+          });
+
+          try {
+            await runtime.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
+              ctx: ctxPayload,
+              cfg: cfg as OpenClawConfig,
+              dispatcherOptions: {
+                ...prefixOptions,
+                deliver: async (payload) => {
+                  const replyText = (payload as { text?: string }).text;
+                  if (replyText) {
+                    await reply(replyText);
+                  }
+                },
+                onError: (err) => {
+                  ctx.log?.error?.(`[${account.accountId}] Nostr dispatch error: ${String(err)}`);
+                },
+              },
+              replyOptions: { onModelSelected },
+            });
+          } catch (err) {
+            ctx.log?.error?.(
+              `[${account.accountId}] Nostr dispatch failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         },
         onError: (error, context) => {
           ctx.log?.error?.(`[${account.accountId}] Nostr error (${context}): ${error.message}`);
